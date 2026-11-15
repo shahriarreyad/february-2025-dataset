@@ -1,0 +1,17 @@
+# Secrets -- never commit
+.env
+*service-account*.json
+*-key.json
+
+# Collected data stays on your PC / the Render disk, not in git
+historical_datasets/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Temp files
+*.part
+*.zip

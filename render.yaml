@@ -1,0 +1,44 @@
+# Render Blueprint -- FREE plan. In Render: New -> Blueprint -> pick this repo.
+#
+# The server only processes data: download the ZIP to your PC or use
+# "Save to Google Drive". Its disk is scratch space that is wiped whenever
+# the free instance restarts or sleeps (after ~15 idle minutes), so save
+# each area before you leave it.
+services:
+  - type: web
+    name: february-2025-dataset
+    runtime: python
+    plan: free
+    region: singapore          # closest Render region to Bangladesh
+    buildCommand: pip install -r requirements.txt
+    # ONE worker process (jobs + their background threads live in its
+    # memory), a few threads for concurrent requests, and a long timeout
+    # for big ZIP downloads.
+    startCommand: gunicorn app:app --workers 1 --threads 4 --timeout 600 --bind 0.0.0.0:$PORT
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.10
+      - key: FLASK_DEBUG
+        value: "0"
+      - key: MIRROR_DIR
+        value: "off"
+      # The free instance has 512 MB RAM: cap the GeoTIFF at 4 million
+      # pixels (~400 km2 at 10 m) so a large area can't crash it.
+      - key: MAX_TOTAL_PIXELS
+        value: "4000000"
+      # Scratch disk: delete jobs older than a day.
+      - key: JOB_RETENTION_HOURS
+        value: "24"
+      # Entered in the Render dashboard (never in git):
+      - key: EARTH_ENGINE_PROJECT_ID
+        sync: false
+      - key: EE_SERVICE_ACCOUNT_KEY
+        sync: false
+      - key: GOOGLE_OAUTH_CLIENT_ID
+        sync: false
+      - key: APP_USERNAME
+        sync: false
+      - key: APP_PASSWORD
+        sync: false
