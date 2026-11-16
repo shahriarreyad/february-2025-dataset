@@ -41,8 +41,27 @@ saved as GeoJSON, then rasterized onto **both** image grids:
 | `<stem>_screenshot.png` + `<stem>_screenshot_mask.png` | screenshot model (same size) |
 | `<stem>_labels.geojson` | canonical polygons, EPSG:4326 |
 
-Pixel value 255 means *ignore* (outside the selected polygon, or GeoTIFF
-no-data). The screenshot and its mask have `.pgw`/`.prj` world files
+Pixel value 255 means *ignore* (outside the selected polygon, GeoTIFF
+no-data, or the uncertain border strip). With "Unlabeled area = Other" on
+(default), every other unlabeled pixel inside the area becomes 9
+(Unknown / other) -- so you only need to draw the classes you care about
+(e.g. tree and grass).
+
+### Area statistics (computed on every save)
+
+`labels/<stem>_label_stats.json` / `.csv` and the sidebar show: the total
+selected area in m², each class's area and %, the unlabeled rest, and a
+**border analysis**. Draw only where you are sure; a strip (default 2 m)
+around each class is then checked against the image:
+
+* **certain** = what you drew (lower bound)
+* **estimated** = certain + strip pixels that look like that surface
+  (Excess-Green test on the screenshot / NDVI on the GeoTIFF for
+  tree, grass, shrub; half the strip for other classes)
+* **maximum** = certain + the whole strip, with the ± uncertainty
+
+On a synthetic test (tree drawn 10% too small) the certain area was 19%
+low and the estimate 2.6% low; when drawn exactly, the estimate did not grow. The screenshot and its mask have `.pgw`/`.prj` world files
 (EPSG:3857), so they open georeferenced in QGIS/ArcGIS. "Download dataset
 (ZIP)" packages all of this into `geotiff_model/`, `screenshot_model/` and
 `labels/` folders with `metadata.json`, `classes.json` and a README.

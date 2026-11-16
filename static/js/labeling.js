@@ -25,6 +25,12 @@
     const VERTEX_HIT_SCREEN_PX = 8;
     const EDGE_HIT_SCREEN_PX = 6;
     const DRAG_THRESHOLD_SCREEN_PX = 3;
+    // Freehand: sample the stroke every ~2 screen px, then simplify it so the
+    // saved polygon stays within ~1 screen px of what was drawn.
+    const FREEHAND_MIN_STEP_SCREEN_PX = 2;
+    const FREEHAND_SIMPLIFY_SCREEN_PX = 1.2;
+    const FREEHAND_MIN_AREA_SCREEN_PX2 = 150; // smaller strokes are taps/slips, not regions
+    const TAP_MAX_MOVE_SCREEN_PX = 10;
     const MIN_SCALE = 0.02;
     const MAX_SCALE = 16;
 
@@ -52,6 +58,15 @@
     let selectedIndex = -1;
     let dragVertex = null; // {polygon, vertex, startX, startY, active}
     let eraseTarget = null; // {type: "polygon", index} | {type: "draft"} under the cursor in Erase mode
+
+    // Freehand stroke in progress (press-and-hold drawing): {pointerId, pointerType, points}
+    let stroke = null;
+    // Touch input: active fingers, two-finger pan/zoom gesture, and a
+    // finger tap waiting to be confirmed (so the first finger of a pinch
+    // never adds a point or selects something).
+    const activeTouches = new Map();
+    let gesture = null;
+    let pendingTap = null;
     let polygonsVisible = true;
     let aoiVisible = true;
     let fillOpacity = 0.35;
@@ -311,7 +326,100 @@
                 ctx.stroke();
             });
         }
+
+        if (stroke && stroke.points.length) {
+            const entry = classById(activeClassId);
+            const color = entry ? entry.color : "#ffffff";
+            ctx.lineJoin = "round";
+            ctx.lineCap = "round";
+            if (stroke.points.length >= 3) {
+                tracePath(stroke.points, true);
+                ctx.fillStyle = hexToRgba(color, fillOpacity * 0.6);
+                ctx.fill();
+            }
+            tracePath(stroke.points, false);
+            ctx.lineWidth = 2.5 * px;
+            ctx.strokeStyle = color;
+            ctx.stroke();
+            // Dashed preview of the closing edge: releasing closes the shape here.
+            if (stroke.points.length >= 2) {
+                const first = stroke.points[0];
+                const last = stroke.points[stroke.points.length - 1];
+                ctx.beginPath();
+                ctx.moveTo(last[0], last[1]);
+                ctx.lineTo(first[0], first[1]);
+                ctx.setLineDash([5 * px, 5 * px]);
+                ctx.lineWidth = 1.5 * px;
+                ctx.stroke();
+                ctx.setLineDash([]);
+            }
+            ctx.lineCap = "butt";
+        }
         updateContextBar();
+    }
+
+    // ---------------- Freehand ----------------
+    function simplifyPath(points, tolerance) {
+        // Ramer-Douglas-Peucker, iterative.
+        if (points.length < 3) return points.slice();
+        const keep = new Uint8Array(points.length);
+        keep[0] = keep[points.length - 1] = 1;
+        const stack = [[0, points.length - 1]];
+        while (stack.length) {
+            const [start, end] = stack.pop();
+            let maxDist = 0;
+            let index = -1;
+            for (let i = start + 1; i < end; i++) {
+                const d = distanceToSegment(points[i], points[start], points[end]);
+                if (d > maxDist) { maxDist = d; index = i; }
+            }
+            if (index !== -1 && maxDist > tolerance) {
+                keep[index] = 1;
+                stack.push([start, index], [index, end]);
+            }
+        }
+        return points.filter((_, i) => keep[i]);
+    }
+
+    function addStrokePoint(clientX, clientY) {
+        const point = clampToImage(screenToImage(clientX, clientY));
+        const last = stroke.points[stroke.points.length - 1];
+        if (!last || Math.hypot(point[0] - last[0], point[1] - last[1]) * view.scale >= FREEHAND_MIN_STEP_SCREEN_PX) {
+            stroke.points.push(point);
+            return true;
+        }
+        return false;
+    }
+
+    function cancelStroke() {
+        if (!stroke) return false;
+        stroke = null;
+        redraw();
+        return true;
+    }
+
+    function finishStroke() {
+        const drawn = stroke;
+        stroke = null;
+        if (!drawn) return;
+        let points = simplifyPath(drawn.points, FREEHAND_SIMPLIFY_SCREEN_PX / view.scale);
+        // If the stroke ended where it started, drop the duplicate end point.
+        if (points.length >= 4) {
+            const first = points[0];
+            const last = points[points.length - 1];
+            if (Math.hypot(first[0] - last[0], first[1] - last[1]) * view.scale < 6) points = points.slice(0, -1);
+        }
+        if (points.length < 3 || polygonAreaPx(points) * view.scale * view.scale < FREEHAND_MIN_AREA_SCREEN_PX2) {
+            redraw();
+            setStatus("That stroke was too small to be a region -- press, hold and draw around the area.", true);
+            return;
+        }
+        snapshot();
+        polygons.push({ class_id: activeClassId, points });
+        markDirty();
+        refreshLists();
+        redraw();
+        setStatus(`Freehand polygon added as "${classById(activeClassId).label}" (${points.length} points). Draw the next one, or Ctrl+Z to undo.`);
     }
 
     // ---------------- History ----------------
@@ -472,6 +580,18 @@
                     ? `<button type="button" class="btn btn-sm" data-ctx="reclass">Change to ${escapeHtml(active.label)}</button>` : "") +
                 `<button type="button" class="btn btn-sm btn-danger" data-ctx="delete">Delete <span class="kbd">Del</span></button>` +
                 `<button type="button" class="btn btn-sm btn-ghost" data-ctx="deselect">Deselect</button>`;
+        } else if (stroke) {
+            const entry = classById(activeClassId) || { label: "?", color: "#fff" };
+            html =
+                `<span class="class-swatch" style="background:${entry.color}"></span>` +
+                `<strong>Drawing ${escapeHtml(entry.label)}</strong>` +
+                `<span class="ctx-meta">release to close the shape · Esc to cancel</span>`;
+        } else if (tool === "freehand" && !currentPoints.length) {
+            const entry = classById(activeClassId) || { label: "?", color: "#fff" };
+            html =
+                `<span class="class-swatch" style="background:${entry.color}"></span>` +
+                `<strong>Freehand ${escapeHtml(entry.label)}</strong>` +
+                `<span class="ctx-meta">press and hold, draw around the area, release to close it</span>`;
         } else if (currentPoints.length) {
             const entry = classById(activeClassId) || { label: "?", color: "#fff" };
             html =
@@ -484,13 +604,23 @@
         } else if (tool === "erase") {
             html = `<strong>Erase</strong><span class="ctx-meta">Hover a polygon or an unfinished drawing -- it turns red -- then click to delete only that.</span>`;
         } else if (tool === "select") {
-            html = `<strong>Select</strong><span class="ctx-meta">Click a polygon to select it. Click again on overlapping polygons to cycle. Click empty space to deselect.</span>`;
+            html = `<strong>Select</strong><span class="ctx-meta">Click a polygon to select it. Click again on overlapping polygons to cycle.</span>`;
+        } else if (tool === "draw") {
+            const entry = classById(activeClassId) || { label: "?", color: "#fff" };
+            html =
+                `<span class="class-swatch" style="background:${entry.color}"></span>` +
+                `<strong>Points ${escapeHtml(entry.label)}</strong>` +
+                `<span class="ctx-meta">click to add points, click the first point or press Enter to close</span>`;
         }
+        // Pan hint only for the idle hints (no buttons), to keep the strip short.
+        if (html && !html.includes("data-ctx")) html += `<span class="ctx-meta ctx-pan-hint">· drag the empty space to move the image, double-click it to centre</span>`;
+        // The strip always keeps its height (only its content changes), so
+        // the image area never resizes underneath the user.
+        if (!baseImage) html = "";
         if (bar.dataset.html !== html) {
             bar.innerHTML = html;
             bar.dataset.html = html;
         }
-        bar.hidden = !html || !baseImage;
     }
 
     $("context-bar").addEventListener("mousedown", (event) => event.stopPropagation());
@@ -605,16 +735,20 @@
         hoverPoint = null;
         eraseTarget = null;
         dragVertex = null;
+        stroke = null;
+        pendingTap = null;
         if (name !== "select") selectedIndex = -1;
         document.querySelectorAll("#tool-modes [data-tool]").forEach((btn) => btn.classList.toggle("active", btn.dataset.tool === name));
         viewport.classList.toggle("mode-select", name === "select");
         viewport.classList.toggle("mode-erase", name === "erase");
+        viewport.classList.toggle("mode-freehand", name === "freehand");
         refreshLists();
         redraw();
         setStatus({
             draw: currentPoints.length
                 ? "Draw: continuing your unfinished polygon. Click the first point or press Enter to close, Esc to cancel."
                 : "Draw: click to add points, click the first point (or press Enter) to close.",
+            freehand: "Freehand: press and hold (mouse, finger or pen), draw around the area, release to close it.",
             select: "Select: click a polygon to select it, drag its square handles to adjust, Del to delete it.",
             erase: "Erase: hover a polygon or unfinished drawing (it turns red), then click to delete only that."
         }[name]);
@@ -637,28 +771,11 @@
         return index === -1 ? null : { type: "polygon", index };
     }
 
-    canvas.addEventListener("pointerdown", function (event) {
-        if (!baseImage) return;
-        if (event.button === 1 || event.button === 2 || spaceHeld) {
-            panState = { x: event.clientX, y: event.clientY, ox: view.offsetX, oy: view.offsetY };
-            viewport.classList.add("panning");
-            event.preventDefault();
-            return;
-        }
-        if (event.button !== 0) return;
-        const point = screenToImage(event.clientX, event.clientY);
+    /* Click / tap action of the Draw (points), Select and Erase tools. */
+    function primaryAction(clientX, clientY) {
+        const point = screenToImage(clientX, clientY);
 
         if (tool === "select") {
-            if (selectedIndex >= 0 && polygons[selectedIndex]) {
-                const tolerance = VERTEX_HIT_SCREEN_PX / view.scale;
-                const vertex = polygons[selectedIndex].points.findIndex((p) => Math.hypot(p[0] - point[0], p[1] - point[1]) <= tolerance);
-                if (vertex !== -1) {
-                    // A drag only starts after the pointer really moves, so a
-                    // plain click on a handle never alters the geometry.
-                    dragVertex = { polygon: selectedIndex, vertex, startX: event.clientX, startY: event.clientY, active: false };
-                    return;
-                }
-            }
             const hits = polygonsAt(point);
             if (!hits.length) {
                 selectedIndex = -1;
@@ -693,7 +810,7 @@
             return;
         }
 
-        // ---- draw ----
+        if (tool !== "draw") return;
         // Ignore the second click of a fast double-click that closed a
         // polygon, so it cannot start a stray one-point drawing.
         if (!currentPoints.length && lastClose && performance.now() - lastClose.time < 400 &&
@@ -716,9 +833,130 @@
         currentPoints.push(clamped);
         hoverPoint = clamped; // the preview starts at the new point itself -- never at an old position
         redraw();
+    }
+
+    // ---- Two-finger pan / pinch-zoom (tablets, phones) ----
+    function touchCenterAndDistance() {
+        const [a, b] = [...activeTouches.values()];
+        const rect = canvas.getBoundingClientRect();
+        return {
+            x: (a.x + b.x) / 2 - rect.left,
+            y: (a.y + b.y) / 2 - rect.top,
+            distance: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y))
+        };
+    }
+
+    function startGesture() {
+        // Two fingers = navigate. Anything the first finger started is undone.
+        if (stroke && stroke.pointerType === "touch") stroke = null;
+        pendingTap = null;
+        dragVertex = null;
+        panState = null;
+        viewport.classList.remove("panning");
+        const c = touchCenterAndDistance();
+        gesture = { scale: view.scale, offsetX: view.offsetX, offsetY: view.offsetY, x: c.x, y: c.y, distance: c.distance };
+        redraw();
+    }
+
+    function updateGesture() {
+        const c = touchCenterAndDistance();
+        const newScale = Math.max(MIN_SCALE, Math.min(gesture.scale * (c.distance / gesture.distance), MAX_SCALE));
+        // Keep the image point that was under the fingers' midpoint under it.
+        const ix = (gesture.x - gesture.offsetX) / gesture.scale;
+        const iy = (gesture.y - gesture.offsetY) / gesture.scale;
+        view.scale = newScale;
+        view.offsetX = c.x - ix * newScale;
+        view.offsetY = c.y - iy * newScale;
+        redraw();
+    }
+
+    // The empty space around the image is for moving the view: a press
+    // there pans (any tool, mouse/finger/pen), a double-click centres.
+    // A few screen pixels around the edge still count as the image, so a
+    // point can be placed right on the border.
+    const IMAGE_EDGE_MARGIN_SCREEN_PX = 6;
+
+    function isOnImage(point) {
+        if (!surfaceSize) return false;
+        const margin = IMAGE_EDGE_MARGIN_SCREEN_PX / view.scale;
+        return point[0] >= -margin && point[1] >= -margin &&
+            point[0] <= surfaceSize.width + margin && point[1] <= surfaceSize.height + margin;
+    }
+
+    function startPan(event) {
+        panState = { x: event.clientX, y: event.clientY, ox: view.offsetX, oy: view.offsetY, pointerId: event.pointerId };
+        viewport.classList.add("panning");
+        hoverPoint = null;
+        try { canvas.setPointerCapture(event.pointerId); } catch (e) { /* not capturable */ }
+    }
+
+    canvas.addEventListener("pointerdown", function (event) {
+        if (!baseImage) return;
+
+        if (event.pointerType === "touch") {
+            activeTouches.set(event.pointerId, { x: event.clientX, y: event.clientY });
+            // Palm rejection: while a pen is drawing, ignore the hand.
+            if (stroke && stroke.pointerType === "pen") return;
+            if (activeTouches.size >= 2) {
+                event.preventDefault();
+                startGesture();
+                return;
+            }
+        }
+        if (gesture) return;
+        if (stroke && event.pointerId !== stroke.pointerId) return; // one stroke at a time
+
+        if (event.button === 1 || event.button === 2 || spaceHeld) {
+            startPan(event);
+            event.preventDefault();
+            return;
+        }
+        if (event.button !== 0) return;
+        const point = screenToImage(event.clientX, event.clientY);
+        if (!isOnImage(point)) {
+            startPan(event);
+            event.preventDefault();
+            return;
+        }
+
+        // Dragging a handle of the selected polygon (mouse, pen or finger).
+        if (tool === "select" && selectedIndex >= 0 && polygons[selectedIndex]) {
+            const tolerance = (event.pointerType === "touch" ? VERTEX_HIT_SCREEN_PX * 2 : VERTEX_HIT_SCREEN_PX) / view.scale;
+            const vertex = polygons[selectedIndex].points.findIndex((p) => Math.hypot(p[0] - point[0], p[1] - point[1]) <= tolerance);
+            if (vertex !== -1) {
+                // A drag only starts after the pointer really moves, so a
+                // plain click on a handle never alters the geometry.
+                dragVertex = { polygon: selectedIndex, vertex, startX: event.clientX, startY: event.clientY, active: false, pointerId: event.pointerId };
+                return;
+            }
+        }
+
+        if (tool === "freehand") {
+            event.preventDefault();
+            selectedIndex = -1;
+            stroke = { pointerId: event.pointerId, pointerType: event.pointerType, points: [clampToImage(point)] };
+            try { canvas.setPointerCapture(event.pointerId); } catch (e) { /* not capturable */ }
+            redraw();
+            return;
+        }
+
+        if (event.pointerType === "touch") {
+            // Confirmed on lift, so the first finger of a pinch does nothing.
+            pendingTap = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+            return;
+        }
+        primaryAction(event.clientX, event.clientY);
     });
 
     window.addEventListener("pointermove", function (event) {
+        if (event.pointerType === "touch" && activeTouches.has(event.pointerId)) {
+            activeTouches.set(event.pointerId, { x: event.clientX, y: event.clientY });
+            if (gesture && activeTouches.size >= 2) {
+                updateGesture();
+                return;
+            }
+        }
+        if (gesture) return;
         if (panState) {
             view.offsetX = panState.ox + (event.clientX - panState.x);
             view.offsetY = panState.oy + (event.clientY - panState.y);
@@ -726,11 +964,26 @@
             return;
         }
         if (!baseImage) return;
+
+        if (stroke && event.pointerId === stroke.pointerId) {
+            // Coalesced events keep pen strokes smooth at high sampling rates.
+            const samples = typeof event.getCoalescedEvents === "function" ? event.getCoalescedEvents() : [];
+            let added = false;
+            (samples.length ? samples : [event]).forEach((sample) => { added = addStrokePoint(sample.clientX, sample.clientY) || added; });
+            if (added) redraw();
+            return;
+        }
+        if (pendingTap && event.pointerId === pendingTap.pointerId &&
+            Math.hypot(event.clientX - pendingTap.x, event.clientY - pendingTap.y) > TAP_MAX_MOVE_SCREEN_PX) {
+            pendingTap = null; // a swipe, not a tap
+        }
+
         const rect = canvas.getBoundingClientRect();
         const inside = event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom;
         const point = screenToImage(event.clientX, event.clientY);
+        viewport.classList.toggle("over-empty", inside && !isOnImage(point) && !dragVertex);
 
-        if (dragVertex) {
+        if (dragVertex && (dragVertex.pointerId === undefined || dragVertex.pointerId === event.pointerId)) {
             if (!dragVertex.active) {
                 if (Math.hypot(event.clientX - dragVertex.startX, event.clientY - dragVertex.startY) < DRAG_THRESHOLD_SCREEN_PX) return;
                 snapshot();
@@ -755,10 +1008,10 @@
             }
         }
 
-        if (tool === "draw" && currentPoints.length) {
-            hoverPoint = inside ? clampToImage(point) : null;
+        if (tool === "draw" && currentPoints.length && event.pointerType !== "touch") {
+            hoverPoint = inside && isOnImage(point) ? clampToImage(point) : null;
             redraw();
-        } else if (tool === "erase") {
+        } else if (tool === "erase" && event.pointerType !== "touch") {
             const target = inside ? eraseTargetAt(point) : null;
             if (JSON.stringify(target) !== JSON.stringify(eraseTarget)) {
                 eraseTarget = target;
@@ -767,10 +1020,33 @@
         }
     });
 
-    window.addEventListener("pointerup", function () {
+    function endPointer(event, cancelled) {
+        if (event.pointerType === "touch") {
+            activeTouches.delete(event.pointerId);
+            if (gesture) {
+                if (activeTouches.size < 2) gesture = null;
+                pendingTap = null;
+                return;
+            }
+        }
         if (panState) {
             panState = null;
             viewport.classList.remove("panning");
+        }
+        if (stroke && event.pointerId === stroke.pointerId) {
+            if (cancelled) {
+                cancelStroke();
+                setStatus("Stroke cancelled.");
+            } else {
+                finishStroke();
+            }
+            return;
+        }
+        if (pendingTap && event.pointerId === pendingTap.pointerId) {
+            const tap = pendingTap;
+            pendingTap = null;
+            if (!cancelled) primaryAction(tap.x, tap.y);
+            return;
         }
         if (dragVertex) {
             const moved = dragVertex.active;
@@ -781,7 +1057,10 @@
             }
             redraw();
         }
-    });
+    }
+
+    window.addEventListener("pointerup", (event) => endPointer(event, false));
+    window.addEventListener("pointercancel", (event) => endPointer(event, true));
 
     canvas.addEventListener("pointerleave", function () {
         if (hoverPoint || eraseTarget) {
@@ -793,6 +1072,11 @@
 
     canvas.addEventListener("dblclick", function (event) {
         event.preventDefault();
+        if (baseImage && !isOnImage(screenToImage(event.clientX, event.clientY))) {
+            fitToScreen();
+            setStatus("Image centred.");
+            return;
+        }
         if (tool !== "draw" || !currentPoints.length) return;
         // Both clicks of the double-click added a point at the same spot;
         // drop the duplicate before closing.
@@ -822,8 +1106,11 @@
         if (event.ctrlKey || event.metaKey || event.altKey) return;
         if (event.key === "Enter" && currentPoints.length) { event.preventDefault(); closeCurrentPolygon(); return; }
         if (event.key === "Escape") {
-            // Esc cancels an unfinished drawing first; otherwise it deselects.
-            if (!cancelDraft() && selectedIndex >= 0) {
+            // Esc cancels a freehand stroke or an unfinished drawing first;
+            // otherwise it deselects.
+            if (cancelStroke()) {
+                setStatus("Stroke cancelled.");
+            } else if (!cancelDraft() && selectedIndex >= 0) {
                 selectedIndex = -1;
                 refreshLists();
                 redraw();
@@ -851,6 +1138,7 @@
         }
         const key = event.key.toLowerCase();
         if (key === "d") setTool("draw");
+        else if (key === "b") setTool("freehand");
         else if (key === "s") setTool("select");
         else if (key === "e") setTool("erase");
         else if (key === "f") fitToScreen();
@@ -905,7 +1193,8 @@
         else document.exitFullscreen();
     });
     document.addEventListener("fullscreenchange", function () {
-        $("label-fullscreen-btn").textContent = document.fullscreenElement ? "✕ Exit fullscreen" : "⛶ Fullscreen";
+        $("label-fullscreen-btn").textContent = document.fullscreenElement ? "✕" : "⛶";
+        $("label-fullscreen-btn").title = document.fullscreenElement ? "Exit fullscreen" : "Fullscreen";
     });
 
     new ResizeObserver(() => {
@@ -1120,6 +1409,8 @@
         dirty = false;
         $("save-result").hidden = true;
         $("save-warning-panel").hidden = true;
+        const savedStats = data.labeling && String(data.labeling.year) === String(data.year) ? data.labeling.area_stats : null;
+        renderAreaStats(savedStats);
 
         renderDatasetInfo(data);
         const link = $("download-dataset-link");
@@ -1165,6 +1456,91 @@
         $("dataset-info").hidden = false;
     }
 
+    // ---------------- Area statistics ----------------
+    const OPTION_KEYS = { band: "labelBorderBandM", other: "labelFillOther" };
+    try {
+        const savedBand = localStorage.getItem(OPTION_KEYS.band);
+        if (savedBand !== null && savedBand !== "") $("border-band-input").value = savedBand;
+        const savedOther = localStorage.getItem(OPTION_KEYS.other);
+        if (savedOther !== null) $("fill-other-input").checked = savedOther === "1";
+    } catch (e) { /* storage blocked */ }
+    $("border-band-input").addEventListener("change", function () {
+        this.value = String(borderBandValue());
+        try { localStorage.setItem(OPTION_KEYS.band, this.value); } catch (e) { /* storage blocked */ }
+    });
+    $("fill-other-input").addEventListener("change", function () {
+        try { localStorage.setItem(OPTION_KEYS.other, this.checked ? "1" : "0"); } catch (e) { /* storage blocked */ }
+    });
+
+    function borderBandValue() {
+        const value = Number($("border-band-input").value);
+        return Number.isFinite(value) ? Math.max(0, Math.min(value, 20)) : 2;
+    }
+
+    function formatM2(m2) {
+        if (m2 == null) return "-";
+        const rounded = Math.round(m2).toLocaleString();
+        return m2 >= 10000 ? `${rounded} m² (${(m2 / 10000).toFixed(2)} ha)` : `${rounded} m²`;
+    }
+
+    function formatArea2(m2) {
+        // compact form for the sidebar table
+        if (m2 == null) return "-";
+        return m2 >= 10000 ? `${(m2 / 10000).toFixed(2)} ha` : `${Math.round(m2).toLocaleString()} m²`;
+    }
+
+    function formatPct(pct) {
+        if (pct == null) return "-";
+        return pct > 0 && pct < 0.1 ? "<0.1%" : `${pct.toFixed(1)}%`;
+    }
+
+    function renderAreaStats(stats) {
+        const section = $("stats-section");
+        const grid = stats && stats.primary_grid ? stats[`${stats.primary_grid}_grid`] : null;
+        if (!grid) {
+            section.hidden = true;
+            return;
+        }
+        // Tree first (the main class of interest), then by area.
+        const classes = grid.classes.slice().sort((a, b) =>
+            (b.class_key === "forest_tree") - (a.class_key === "forest_tree") || b.area_m2 - a.area_m2);
+        const otherLabel = stats.unlabeled_as_other === false ? "Not labeled (ignored)" : "Other / not labeled";
+
+        const bar = classes.map((c) => `<span title="${escapeHtml(c.class_name)} ${formatPct(c.percent)}" style="width:${c.percent}%;background:${c.color}"></span>`).join("") +
+            `<span title="Uncertain border" style="width:${grid.uncertain_border.percent}%;background:repeating-linear-gradient(45deg,#64748b 0 3px,transparent 3px 6px)"></span>`;
+
+        const rows = classes.map((c) => {
+            const b = c.border;
+            const border = b ? `<tr class="stats-sub"><td colspan="3"><div class="stats-border">` +
+                `certain ${formatArea2(b.certain_m2)} → <b>est. ${formatArea2(b.estimated_m2)} (${formatPct(b.estimated_percent)})</b> · max ${formatArea2(b.maximum_m2)} · ±${b.uncertainty_percent}%` +
+                `</div></td></tr>` : "";
+            return `<tr><td><span class="class-swatch" style="background:${c.color}"></span>${escapeHtml(c.class_name)}</td>` +
+                `<td class="num">${formatArea2(c.area_m2)}</td><td class="num"><strong>${formatPct(c.percent)}</strong></td></tr>` + border;
+        }).join("");
+
+        let comparison = "";
+        const tif = stats.geotiff_grid;
+        if (stats.primary_grid === "screenshot" && tif) {
+            const tree = tif.classes.find((c) => c.class_key === "forest_tree");
+            if (tree) {
+                comparison = `<div class="stats-note">Same labels on the 10 m GeoTIFF grid: Tree ${formatArea2(tree.area_m2)} (${formatPct(tree.percent)})` +
+                    (tree.border ? `, est. ${formatArea2(tree.border.estimated_m2)} using NDVI.` : ".") + `</div>`;
+            }
+        }
+
+        $("stats-panel").innerHTML =
+            `<div class="stats-total"><div><span>Selected area</span><br><strong>${formatM2(stats.aoi_area_m2)}</strong></div>` +
+            `<span>${grid.grid === "screenshot" ? "screenshot" : "GeoTIFF"} grid · ${grid.pixel_size_m} m/px</span></div>` +
+            `<div class="stats-bar">${bar}</div>` +
+            `<table class="stats-table">${rows}` +
+            `<tr class="stats-muted"><td>Uncertain border (${stats.border_band_m} m, ignored)</td><td class="num">${formatArea2(grid.uncertain_border.area_m2)}</td><td class="num">${formatPct(grid.uncertain_border.percent)}</td></tr>` +
+            `<tr class="stats-muted"><td>${otherLabel}</td><td class="num">${formatArea2(grid.other_unlabeled.area_m2)}</td><td class="num">${formatPct(grid.other_unlabeled.percent)}</td></tr>` +
+            `</table>` +
+            `<div class="stats-note">Certain = what you drew. Estimated = certain + border pixels that look like that surface in the image (green test for tree/grass/shrub). Saved as <code>labels/…_label_stats.json</code> and <code>.csv</code>.</div>` +
+            comparison;
+        section.hidden = false;
+    }
+
     // ---------------- Saving ----------------
     async function submitSave(confirmDespiteWarning) {
         const button = $("save-mask-btn");
@@ -1176,7 +1552,9 @@
             year: year,
             polygons: polygons.map((p) => ({ class_id: p.class_id, points: p.points })),
             reference_mode: currentMode,
-            confirm_despite_warning: false
+            confirm_despite_warning: false,
+            border_band_m: borderBandValue(),
+            fill_unlabeled_as_other: $("fill-other-input").checked
         };
         lastSavePayload = payload;
         try {
@@ -1208,6 +1586,7 @@
                 (!data.screenshot_mask_saved ? "<div>Screenshot mask skipped -- the screenshot is not available.</div>" : "") +
                 `<ul>${statsLines.map((l) => `<li>${escapeHtml(l)}</li>`).join("")}${outputs.map((o) => `<li><code>${escapeHtml(o)}</code></li>`).join("")}</ul>`;
             result.hidden = false;
+            renderAreaStats(data.area_stats);
             setStatus(`Saved. Masks written for ${[data.geotiff_mask_saved && "the GeoTIFF model", data.screenshot_mask_saved && "the screenshot model"].filter(Boolean).join(" and ")}.`);
             loadJobList(null);
         } catch (error) {

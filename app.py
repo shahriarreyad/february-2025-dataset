@@ -24,6 +24,7 @@ from flask import Flask, Response, jsonify, redirect, render_template, request, 
 from services.earth_engine_service import initialize_earth_engine
 from services import historical_collection_service as historical
 from services import labeling_service as labeling
+from services import label_stats
 
 
 app = Flask(__name__)
@@ -363,14 +364,21 @@ def labeling_save_mask():
         stem = historical.scene_stem(job.safe_area_name, int(year))
         directory = job.directory()
         outputs, stats = {}, {}
+        try:
+            border_band_m = float(data.get("border_band_m", label_stats.DEFAULT_BORDER_BAND_M))
+        except (TypeError, ValueError):
+            border_band_m = label_stats.DEFAULT_BORDER_BAND_M
+        border_band_m = max(0.0, min(border_band_m, label_stats.MAX_BORDER_BAND_M))
+        fill_other = data.get("fill_unlabeled_as_other", True) is not False
 
-        tif_mask = None
+        tif_mask = tif_allowed = None
         if tif_path is not None:
             tif_mask = labeling.rasterize_on_geotiff_grid(lonlat_polygons, tif_path)
             valid, aoi = labeling.compute_valid_and_aoi_masks(tif_path, job.coordinates)
-            tif_mask, stats["geotiff"] = labeling.enforce_valid_labels(tif_mask, valid & aoi)
+            tif_allowed = valid & aoi
+            tif_mask, stats["geotiff"] = labeling.enforce_valid_labels(tif_mask, tif_allowed)
 
-        screenshot_mask = None
+        screenshot_mask = aoi_ss = None
         if reference_info and screenshot_path:
             screenshot_mask = labeling.rasterize_on_screenshot_grid(lonlat_polygons, reference_info)
             aoi_ss = labeling.aoi_mask_on_screenshot_grid(job.coordinates, reference_info)
@@ -400,20 +408,57 @@ def labeling_save_mask():
         })
         outputs["labels_geojson"] = labels_name
 
+        # ---- Area statistics + border-uncertainty analysis ----
+        import numpy as np
+        import rasterio
+        from PIL import Image
+
+        screenshot_input = geotiff_input = None
+        if screenshot_mask is not None:
+            screenshot_input = {
+                "mask": screenshot_mask, "aoi": aoi_ss, "reference_info": reference_info,
+                "rgb": np.asarray(Image.open(screenshot_path).convert("RGB")),
+            }
         if tif_mask is not None:
+            with rasterio.open(tif_path) as src:
+                geotiff_input = {"mask": tif_mask, "allowed": tif_allowed, "stack": src.read().astype(np.float32),
+                                 "transform": src.transform, "crs": src.crs}
+        area_stats, ss_band, tif_band = label_stats.compute(
+            job.coordinates, border_band_m, screenshot=screenshot_input, geotiff=geotiff_input
+        )
+        area_stats["unlabeled_as_other"] = fill_other
+        area_stats["other_class_id"] = label_stats.OTHER_CLASS_ID if fill_other else None
+        geotiff_input = screenshot_input = None  # free the large arrays
+
+        if tif_mask is not None:
+            # 6-class mask from what was DRAWN: that scheme has no "other"
+            # class, so the auto-filled rest stays 255 there.
+            six_class = labeling.remap_to_six_class_mask(tif_mask)
+            if fill_other:
+                tif_mask = label_stats.fill_unlabeled_as_other(tif_mask, tif_allowed, tif_band)
             outputs["geotiff_mask_png"] = f"{stem}_mask.png"
             outputs["geotiff_mask_tif"] = f"{stem}_mask.tif"
             outputs["geotiff_label_6class_png"] = f"{stem}_label.png"
             labeling.save_label_png(tif_mask, directory / outputs["geotiff_mask_png"])
             labeling.save_label_geotiff(tif_mask, tif_path, directory / outputs["geotiff_mask_tif"])
-            labeling.save_label_png(labeling.remap_to_six_class_mask(tif_mask), directory / outputs["geotiff_label_6class_png"])
+            labeling.save_label_png(six_class, directory / outputs["geotiff_label_6class_png"])
 
         if screenshot_mask is not None:
+            drawn_only = screenshot_mask
+            if fill_other:
+                screenshot_mask = label_stats.fill_unlabeled_as_other(screenshot_mask, aoi_ss, ss_band)
             outputs["screenshot_mask_png"] = f"{stem}_screenshot_mask.png"
             outputs["screenshot_overlay_png"] = f"{stem}_screenshot_overlay.png"
             labeling.save_label_png(screenshot_mask, directory / outputs["screenshot_mask_png"])
             labeling.copy_world_file(screenshot_path, directory / outputs["screenshot_mask_png"])
-            labeling.save_color_overlay(screenshot_path, screenshot_mask, directory / outputs["screenshot_overlay_png"])
+            # The check image shows what was drawn, not the auto-filled rest.
+            labeling.save_color_overlay(screenshot_path, drawn_only, directory / outputs["screenshot_overlay_png"])
+
+        outputs["label_stats_json"] = f"{stem}_label_stats.json"
+        outputs["label_stats_csv"] = f"{stem}_label_stats.csv"
+        labeling.backup_existing_file(directory / outputs["label_stats_json"])
+        (directory / outputs["label_stats_json"]).write_text(json.dumps(area_stats, indent=2), encoding="utf-8")
+        (directory / outputs["label_stats_csv"]).write_text(label_stats.to_csv(area_stats), encoding="utf-8")
 
         job.labeling.update({
             "year": int(year),
@@ -426,6 +471,9 @@ def labeling_save_mask():
             "saved_at": datetime.now(timezone.utc).isoformat(),
             "outputs": outputs,
             "quality_stats": stats,
+            "area_stats": area_stats,
+            "border_band_m": border_band_m,
+            "unlabeled_as_other": fill_other,
         })
         job.save()
 
@@ -435,6 +483,7 @@ def labeling_save_mask():
             "polygon_count": len(lonlat_polygons),
             "outputs": outputs,
             "quality_stats": stats,
+            "area_stats": area_stats,
             "geotiff_mask_saved": tif_mask is not None,
             "screenshot_mask_saved": screenshot_mask is not None,
         })
@@ -467,8 +516,14 @@ screenshot_model/   Approach 2: model on the high-resolution basemap screenshot
   *.pgw / *.prj           world files (EPSG:3857) georeferencing both images
   <stem>_screenshot_overlay.png  labels blended over the screenshot (visual check only)
 
-Label values: see classes.json. 255 = ignore (outside the selected polygon or
-no-data); exclude it from the loss.
+Label values: see classes.json. 255 = ignore (outside the selected polygon,
+no-data, or the narrow uncertain border around labeled regions); exclude it
+from the loss. If "unlabeled = Other" was on when saving, every other
+unlabeled pixel inside the area is 9 (Unknown / other).
+
+labels/<stem>_label_stats.json / .csv: total area (m2), area and % of each
+class, the unlabeled rest, and the border analysis (certain / estimated /
+maximum area per class).
 Both images cover the same lon/lat rectangle; see metadata.json for exact bounds.
 """
 
@@ -496,8 +551,9 @@ def _dataset_entries(job):
             if key == "screenshot_mask_png":
                 for suffix in (".pgw", ".prj"):
                     entries.append((path.with_suffix(suffix), f"{root}/screenshot_model/{path.with_suffix(suffix).name}"))
-    if outputs.get("labels_geojson"):
-        entries.append((directory / outputs["labels_geojson"], f"{root}/labels/{outputs['labels_geojson']}"))
+    for key in ("labels_geojson", "label_stats_json", "label_stats_csv"):
+        if outputs.get(key):
+            entries.append((directory / outputs[key], f"{root}/labels/{outputs[key]}"))
     return root, entries
 
 

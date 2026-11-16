@@ -65,6 +65,18 @@
             <section class="card-section">
                 <h2 class="section-title"><span class="step-num">5</span>Save &amp; export</h2>
                 <p class="hint">Saving writes masks for <strong>both</strong> models: one on the GeoTIFF grid and one on the screenshot grid, plus the polygons as GeoJSON (lon/lat).</p>
+                <div class="save-options">
+                    <label class="check-row">
+                        <input type="checkbox" id="fill-other-input" checked>
+                        <span>Unlabeled area = <strong>Other</strong> (buildings, roads, water, soil…)</span>
+                    </label>
+                    <label class="inline-field">
+                        <span>Border tolerance</span>
+                        <input id="border-band-input" class="input input-sm" type="number" min="0" max="20" step="0.5" value="2">
+                        <span>m</span>
+                    </label>
+                    <p class="hint">Draw only where you are sure. A strip this wide around your labels is checked against the image to estimate the real area, and is left as “ignore” in the masks.</p>
+                </div>
                 <button type="button" id="save-mask-btn" class="btn btn-primary btn-block" disabled>Save labels</button>
                 <div id="save-warning-panel" class="alert alert-warning" hidden>
                     <div id="save-warning-text"></div>
@@ -81,6 +93,11 @@
                 <div id="drive-status" class="drive-status" hidden></div>
             </section>
 
+            <section class="card-section" id="stats-section" hidden>
+                <h2 class="section-title"><span class="step-num">6</span>Area statistics</h2>
+                <div id="stats-panel"></div>
+            </section>
+
             <section class="card-section">
                 <details>
                     <summary class="section-title" style="cursor:pointer;margin:0">Shortcuts</summary>
@@ -88,7 +105,8 @@
                         <li><span class="kbd">Click</span> add point · click the first point or <span class="kbd">Enter</span> to close</li>
                         <li><span class="kbd">⌫</span> remove the last point · <span class="kbd">Esc</span> cancel the unfinished drawing</li>
                         <li><span class="kbd">1</span>–<span class="kbd">0</span> pick the class for new polygons</li>
-                        <li><span class="kbd">D</span> draw · <span class="kbd">S</span> select/move points · <span class="kbd">E</span> erase (hover = red, click = delete)</li>
+                        <li><span class="kbd">D</span> points · <span class="kbd">B</span> freehand (press, hold, draw, release) · <span class="kbd">S</span> select/move points · <span class="kbd">E</span> erase (hover = red, click = delete)</li>
+                        <li>Tablet: draw with pen or finger · <strong>two fingers</strong> to pinch-zoom and move</li>
                         <li><span class="kbd">Del</span> delete the selected polygon · <span class="kbd">Esc</span> deselect</li>
                         <li><span class="kbd">Ctrl+Z</span> undo · <span class="kbd">Ctrl+Y</span> redo</li>
                         <li><span class="kbd">Wheel</span> zoom at cursor · <span class="kbd">Space</span>+drag or right-drag to pan</li>
@@ -100,7 +118,8 @@
         <section class="card workspace">
             <div class="toolbar">
                 <div class="toolbar-group" id="tool-modes">
-                    <button type="button" class="btn btn-sm active" data-tool="draw" title="Draw polygons (D)">✎ Draw</button>
+                    <button type="button" class="btn btn-sm active" data-tool="draw" title="Click to place points (D)">• Points</button>
+                    <button type="button" class="btn btn-sm" data-tool="freehand" title="Press, hold and draw -- mouse, finger or pen (B)">✍ Freehand</button>
                     <button type="button" class="btn btn-sm" data-tool="select" title="Select / move points (S)">⬚ Select</button>
                     <button type="button" class="btn btn-sm" data-tool="erase" title="Click a polygon to delete it (E)">⌫ Erase</button>
                 </div>
@@ -122,12 +141,12 @@
                     <button type="button" id="toggle-aoi-btn" class="btn btn-sm btn-ghost active">Area outline</button>
                 </div>
                 <span class="spacer"></span>
-                <button type="button" id="label-fullscreen-btn" class="btn btn-sm btn-ghost">⛶ Fullscreen</button>
+                <button type="button" id="label-fullscreen-btn" class="btn btn-sm btn-ghost" title="Fullscreen" aria-label="Fullscreen">⛶</button>
             </div>
 
+            <div id="context-bar" class="context-bar"></div>
             <div id="canvas-viewport" class="canvas-viewport">
                 <div class="canvas-stage"><canvas id="label-canvas" width="1" height="1"></canvas></div>
-                <div id="context-bar" class="context-bar" hidden></div>
                 <div id="canvas-empty" class="canvas-empty">
                     <div><strong>No image loaded</strong>Pick an area in the sidebar to start labeling.</div>
                 </div>
