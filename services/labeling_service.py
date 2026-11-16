@@ -131,6 +131,12 @@ BLANK_TILE_STD_MAX = 2.0
 
 def tile_validity_problem(image: Image.Image) -> Optional[str]:
     """None if the tile looks like real imagery, otherwise the reason."""
+    if max(image.size) > 1024:
+        # Whole-screenshot check: a reduced copy is enough to spot a blank or
+        # placeholder image and avoids a ~100 MB int16 copy (every individual
+        # tile was already checked at full resolution).
+        image = image.copy()
+        image.thumbnail((1024, 1024))
     arr = np.asarray(image.convert("RGB"), dtype=np.int16)
     if float(arr.std()) < BLANK_TILE_STD_MAX:
         return "blank / no-data tile"
@@ -150,7 +156,9 @@ def _http_session() -> requests.Session:
     return session
 
 
-def _fetch_tiles(session, tile_url_template: str, zoom: int, tiles: list[tuple[int, int]]) -> dict:
+def _fetch_tiles(session, tile_url_template: str, zoom: int, tiles: list[tuple[int, int]], on_tile) -> None:
+    """Download tiles in parallel and hand each one to on_tile(tile, image)
+    as soon as it arrives, so only a few tiles are ever held in memory."""
     def fetch(tile):
         tile_x, tile_y = tile
         response = session.get(tile_url_template.format(z=zoom, x=tile_x, y=tile_y), timeout=30)
@@ -158,7 +166,8 @@ def _fetch_tiles(session, tile_url_template: str, zoom: int, tiles: list[tuple[i
         return tile, Image.open(io.BytesIO(response.content)).convert("RGB")
 
     with ThreadPoolExecutor(max_workers=TILE_FETCH_WORKERS) as pool:
-        return dict(pool.map(fetch, tiles))
+        for tile, image in pool.map(fetch, tiles):
+            on_tile(tile, image)
 
 
 # ---------------------------------------------------------------------------
@@ -218,20 +227,27 @@ def capture_basemap_reference(
         if len(tiles) > MAX_TILE_COUNT:
             continue
 
-        fetched = _fetch_tiles(session, tile_url_template, zoom, tiles)
-        problems = {tile: tile_validity_problem(image) for tile, image in fetched.items()}
-        bad = {tile: reason for tile, reason in problems.items() if reason}
+        mosaic = Image.new("RGB", ((tile_x_max - tile_x_min + 1) * TILE_SIZE_PX, (tile_y_max - tile_y_min + 1) * TILE_SIZE_PX))
+        bad = {}
+
+        def place(tile, image):
+            reason = tile_validity_problem(image)
+            if reason:
+                bad[tile] = reason
+            else:
+                mosaic.paste(image, ((tile[0] - tile_x_min) * TILE_SIZE_PX, (tile[1] - tile_y_min) * TILE_SIZE_PX))
+
+        _fetch_tiles(session, tile_url_template, zoom, tiles, place)
         if bad:
+            del mosaic
             reason = next(iter(bad.values()))
             rejected.append(f"zoom {zoom}: {len(bad)}/{len(tiles)} tiles invalid ({reason})")
             print(f"Screenshot: zoom {zoom} rejected -- {len(bad)}/{len(tiles)} tiles invalid ({reason}); trying zoom {zoom - 1}.")
             continue
 
-        mosaic = Image.new("RGB", ((tile_x_max - tile_x_min + 1) * TILE_SIZE_PX, (tile_y_max - tile_y_min + 1) * TILE_SIZE_PX))
-        for (tile_x, tile_y), image in fetched.items():
-            mosaic.paste(image, ((tile_x - tile_x_min) * TILE_SIZE_PX, (tile_y - tile_y_min) * TILE_SIZE_PX))
         offset_x, offset_y = tile_x_min * TILE_SIZE_PX, tile_y_min * TILE_SIZE_PX
         screenshot = mosaic.crop((crop_x0 - offset_x, crop_y0 - offset_y, crop_x1 - offset_x, crop_y1 - offset_y))
+        del mosaic
 
         problem = tile_validity_problem(screenshot)
         if problem:
@@ -514,17 +530,27 @@ def copy_world_file(source_image: Path, target_image: Path) -> None:
             shutil.copy2(source, target_image.with_suffix(suffix))
 
 
-def save_color_overlay(base_image_path: Path, mask_array: np.ndarray, output_path: Path, alpha: float = 0.45) -> None:
-    """Human-check image: the class colors blended over the screenshot."""
-    base = np.asarray(Image.open(base_image_path).convert("RGB"), dtype=np.float32)
-    colors = np.zeros((256, 3), dtype=np.float32)
+def save_color_overlay(base_image_path: Path, mask_array: np.ndarray, output_path: Path, alpha: float = 0.45,
+                       rows_per_chunk: int = 256) -> None:
+    """Human-check image: the class colors blended over the screenshot.
+    Integer blend of only the labeled pixels, a slice of rows at a time,
+    so it needs little memory even for a 4096 px screenshot."""
+    image = np.array(Image.open(base_image_path).convert("RGB"), dtype=np.uint8)  # writable copy
+    colors = np.zeros((256, 3), dtype=np.uint16)
     for class_id, entry in _CLASS_BY_ID.items():
         hex_value = entry["color"].lstrip("#")
         colors[class_id] = [int(hex_value[i:i + 2], 16) for i in (0, 2, 4)]
-    labeled = mask_array != IGNORE_LABEL_VALUE
-    blended = base.copy()
-    blended[labeled] = base[labeled] * (1 - alpha) + colors[mask_array[labeled]] * alpha
-    Image.fromarray(blended.astype(np.uint8), mode="RGB").save(output_path, format="PNG")
+    a = int(round(alpha * 256))
+    for start in range(0, image.shape[0], rows_per_chunk):
+        rows = slice(start, start + rows_per_chunk)
+        block_mask = mask_array[rows]
+        labeled = block_mask != IGNORE_LABEL_VALUE
+        if not labeled.any():
+            continue
+        block = image[rows]
+        base = block[labeled].astype(np.uint16)
+        block[labeled] = ((base * (256 - a) + colors[block_mask[labeled]] * a) >> 8).astype(np.uint8)
+    Image.fromarray(image, mode="RGB").save(output_path, format="PNG")
 
 
 def write_labels_geojson(

@@ -84,25 +84,54 @@ def geotiff_pixel_areas(transform, crs, height: int) -> np.ndarray:
 # Morphology / surface tests (numpy only)
 # ---------------------------------------------------------------------------
 
-def dilate(mask: np.ndarray, radius_px: int) -> np.ndarray:
-    """Binary dilation by ~radius_px, alternating cross and square steps so
-    the grown band is close to round (octagon) rather than a square."""
+def _dilate_full(mask: np.ndarray, radius_px: int) -> np.ndarray:
     out = mask.copy()
-    for step in range(max(0, int(radius_px))):
+    for step in range(radius_px):
         p = np.pad(out, 1)
-        grown = p[1:-1, 1:-1] | p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
+        out = p[1:-1, 1:-1].copy()          # in place from here: ~2 arrays alive
+        out |= p[:-2, 1:-1]
+        out |= p[2:, 1:-1]
+        out |= p[1:-1, :-2]
+        out |= p[1:-1, 2:]
         if step % 2 == 1:
-            grown |= p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:]
-        out = grown
+            out |= p[:-2, :-2]
+            out |= p[:-2, 2:]
+            out |= p[2:, :-2]
+            out |= p[2:, 2:]
+        del p
     return out
 
 
-def greenness(rgb: np.ndarray) -> np.ndarray:
-    """Excess Green index on chromatic coordinates -> True = vegetation."""
-    f = rgb[..., :3].astype(np.float32)
-    total = f.sum(axis=-1) + 1e-6
-    r, g, b = f[..., 0] / total, f[..., 1] / total, f[..., 2] / total
-    return (2 * g - r - b) > EXG_THRESHOLD
+def dilate(mask: np.ndarray, radius_px: int) -> np.ndarray:
+    """Binary dilation by ~radius_px, alternating cross and square steps so
+    the grown band is close to round (octagon) rather than a square. Works
+    only inside the mask's bounding box (+ radius), so small classes on a
+    large screenshot cost almost no memory."""
+    radius_px = max(0, int(radius_px))
+    if radius_px == 0 or not mask.any():
+        return mask.copy()
+    rows = np.flatnonzero(mask.any(axis=1))
+    cols = np.flatnonzero(mask.any(axis=0))
+    r0, r1 = max(0, rows[0] - radius_px), min(mask.shape[0], rows[-1] + radius_px + 1)
+    c0, c1 = max(0, cols[0] - radius_px), min(mask.shape[1], cols[-1] + radius_px + 1)
+    out = np.zeros_like(mask)
+    out[r0:r1, c0:c1] = _dilate_full(mask[r0:r1, c0:c1], radius_px)
+    return out
+
+
+def greenness(rgb: np.ndarray, rows_per_chunk: int = 256) -> np.ndarray:
+    """Excess Green index on chromatic coordinates -> True = vegetation.
+    (2g - r - b > T with r,g,b = R,G,B / (R+G+B)) is evaluated in integer
+    form, a few hundred rows at a time, so a 4096 x 4096 screenshot needs
+    only a few MB of working memory (the free server has 512 MB)."""
+    out = np.zeros(rgb.shape[:2], dtype=bool)
+    scale = 1000
+    threshold = int(round(EXG_THRESHOLD * scale))
+    for start in range(0, rgb.shape[0], rows_per_chunk):
+        block = rgb[start:start + rows_per_chunk, :, :3].astype(np.int32)
+        r, g, b = block[..., 0], block[..., 1], block[..., 2]
+        out[start:start + rows_per_chunk] = scale * (2 * g - r - b) > threshold * (r + g + b)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -111,12 +140,14 @@ def greenness(rgb: np.ndarray) -> np.ndarray:
 
 def _grid_stats(mask: np.ndarray, allowed: np.ndarray, pixel_area: np.ndarray, band_px: int,
                 vegetation: Optional[np.ndarray], grid_name: str, pixel_size_m: float) -> tuple[dict, np.ndarray]:
-    area = np.broadcast_to(pixel_area, mask.shape)
+    row_area = np.asarray(pixel_area, dtype=np.float64).reshape(-1)
     labeled = (mask != L.IGNORE_LABEL_VALUE) & allowed
-    total_m2 = float(area[allowed].sum())
 
     def m2(selection):
-        return float(area[selection].sum())
+        # per-row pixel counts x per-row pixel area: no large temporaries
+        return float(np.count_nonzero(selection, axis=1) @ row_area)
+
+    total_m2 = m2(allowed)
 
     def pct(value):
         return round(100.0 * value / total_m2, 3) if total_m2 else 0.0
