@@ -577,7 +577,10 @@ def write_labels_geojson(
     output_path.write_text(json.dumps({
         "type": "FeatureCollection",
         "crs": {"type": "name", "properties": {"name": "urn:ogc:def:crs:OGC:1.3:CRS84"}},
-        "properties": properties,
+        "properties": {
+            **properties,
+            "overlap_rule": "Features later in this list are on top: where polygons overlap, the later one is the label (as in the masks).",
+        },
         "features": features,
     }, indent=2), encoding="utf-8")
 

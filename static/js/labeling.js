@@ -58,6 +58,13 @@
     let selectedIndex = -1;
     let dragVertex = null; // {polygon, vertex, startX, startY, active}
     let eraseTarget = null; // {type: "polygon", index} | {type: "draft"} under the cursor in Erase mode
+    // Overlap rule: polygons later in the list are ON TOP and win where they
+    // overlap (screen, masks and statistics all follow this order). With
+    // "protect existing labels" on, a new polygon that overlaps existing
+    // ones is placed BEHIND them, so it only fills the free space around
+    // them -- unless it is drawn inside an existing label (a detail such as
+    // a tree inside a building area), which goes on top.
+    let protectExisting = true;
 
     // Freehand stroke in progress (press-and-hold drawing): {pointerId, pointerType, points}
     let stroke = null;
@@ -246,13 +253,21 @@
         const eraseIndex = tool === "erase" && eraseTarget && eraseTarget.type === "polygon" ? eraseTarget.index : -1;
 
         if (polygonsVisible) {
-            polygons.forEach((polygon, index) => {
-                if (index === selectedIndex && hasSelection) return; // drawn last, on top
+            // Paint from the TOP of the stack down. After each polygon, clip
+            // it out of everything painted below it, so a lower polygon never
+            // shows through an upper one and neighbours meet border to border
+            // -- exactly what the saved masks contain.
+            ctx.save();
+            for (let index = polygons.length - 1; index >= 0; index--) {
+                const polygon = polygons[index];
                 const entry = classById(polygon.class_id);
                 const color = entry ? entry.color : "#ffffff";
-                const dim = hasSelection ? 0.45 : 1;
+                const isSelected = hasSelection && index === selectedIndex;
+                const dim = hasSelection && !isSelected ? 0.45 : 1;
                 tracePath(polygon.points, true);
-                ctx.fillStyle = index === eraseIndex ? "rgba(239, 68, 68, 0.45)" : hexToRgba(color, fillOpacity * dim);
+                ctx.fillStyle = index === eraseIndex
+                    ? "rgba(239, 68, 68, 0.45)"
+                    : hexToRgba(color, isSelected ? Math.min(0.85, fillOpacity + 0.2) : fillOpacity * dim);
                 ctx.fill();
                 ctx.globalAlpha = dim;
                 ctx.lineWidth = 2 * px;
@@ -266,15 +281,21 @@
                     ctx.stroke();
                     ctx.setLineDash([]);
                 }
-            });
+                ctx.beginPath();
+                ctx.rect(-1e7, -1e7, 2e7, 2e7);
+                polygon.points.forEach(([x, y], i) => (i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+                ctx.closePath();
+                ctx.clip("evenodd");
+            }
+            ctx.restore();
 
             if (hasSelection) {
+                // Outline + handles of the true shape (also where it is
+                // covered by labels above it), so it can be edited.
                 const polygon = polygons[selectedIndex];
                 const entry = classById(polygon.class_id);
                 const color = entry ? entry.color : "#ffffff";
                 tracePath(polygon.points, true);
-                ctx.fillStyle = hexToRgba(color, Math.min(0.85, fillOpacity + 0.2));
-                ctx.fill();
                 ctx.lineJoin = "round";
                 ctx.lineWidth = 6 * px; // white halo
                 ctx.strokeStyle = "rgba(255, 255, 255, 0.95)";
@@ -415,11 +436,11 @@
             return;
         }
         snapshot();
-        polygons.push({ class_id: activeClassId, points });
+        const placement = placeNewPolygon({ class_id: activeClassId, points });
         markDirty();
         refreshLists();
         redraw();
-        setStatus(`Freehand polygon added as "${classById(activeClassId).label}" (${points.length} points). Draw the next one, or Ctrl+Z to undo.`);
+        setStatus(`Freehand polygon added as "${classById(activeClassId).label}" (${points.length} points)${placementNote(placement)} Ctrl+Z to undo.`);
     }
 
     // ---------------- History ----------------
@@ -462,7 +483,7 @@
             return;
         }
         snapshot();
-        polygons.push({ class_id: activeClassId, points: currentPoints.map((p) => [p[0], p[1]]) });
+        const placement = placeNewPolygon({ class_id: activeClassId, points: currentPoints.map((p) => [p[0], p[1]]) });
         resetDraft();
         // Where the closing click landed: a second click there right away
         // (end of a double-click) must not start a stray new drawing.
@@ -470,7 +491,77 @@
         markDirty();
         refreshLists();
         redraw();
-        setStatus(`Polygon added as "${classById(activeClassId).label}". Keep drawing, or save when done.`);
+        setStatus(`Polygon added as "${classById(activeClassId).label}"${placementNote(placement)} Keep drawing, or save when done.`);
+    }
+
+    // ---------------- Overlap protection ----------------
+    function segmentsCross(a, b, c, d) {
+        const cross = (p, q, r) => (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+        const d1 = cross(c, d, a), d2 = cross(c, d, b), d3 = cross(a, b, c), d4 = cross(a, b, d);
+        return ((d1 > 0) !== (d2 > 0)) && ((d3 > 0) !== (d4 > 0));
+    }
+
+    function bounds(points) {
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        points.forEach(([x, y]) => { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); });
+        return [x0, y0, x1, y1];
+    }
+
+    function polygonsOverlap(a, b) {
+        const [ax0, ay0, ax1, ay1] = bounds(a);
+        const [bx0, by0, bx1, by1] = bounds(b);
+        if (ax1 < bx0 || bx1 < ax0 || ay1 < by0 || by1 < ay0) return false;
+        if (a.some((p) => pointInPolygon(p, b)) || b.some((p) => pointInPolygon(p, a))) return true;
+        for (let i = 0; i < a.length; i++) {
+            for (let j = 0; j < b.length; j++) {
+                if (segmentsCross(a[i], a[(i + 1) % a.length], b[j], b[(j + 1) % b.length])) return true;
+            }
+        }
+        return false;
+    }
+
+    function placeNewPolygon(polygon) {
+        const overlapping = polygons.filter((other) => polygonsOverlap(polygon.points, other.points));
+        if (!protectExisting || !overlapping.length) {
+            polygons.push(polygon);
+            return overlapping.length ? "top-unprotected" : "top";
+        }
+        // Drawn inside an existing label (e.g. a tree inside a building
+        // area): it is a detail of that area, so it goes on top.
+        const xs = polygon.points.map((p) => p[0]);
+        const ys = polygon.points.map((p) => p[1]);
+        const samples = polygon.points.concat([[xs.reduce((s, v) => s + v, 0) / xs.length, ys.reduce((s, v) => s + v, 0) / ys.length]]);
+        const insideShare = samples.filter((p) => overlapping.some((other) => pointInPolygon(p, other.points))).length / samples.length;
+        if (insideShare >= 0.8) {
+            polygons.push(polygon);
+            return "inside";
+        }
+        polygons.unshift(polygon); // behind everything: existing labels stay exactly as they are
+        return "behind";
+    }
+
+    function placementNote(placement) {
+        if (placement === "behind") return " -- placed BEHIND the existing labels it overlaps: they stay unchanged and the new shape only fills the space around them.";
+        if (placement === "inside") return " -- drawn inside an existing label, so it sits on top of it.";
+        if (placement === "top-unprotected") return " -- on top (protection is off, so it covers what it overlaps).";
+        return ".";
+    }
+
+    function moveSelected(where) {
+        if (selectedIndex < 0 || !polygons[selectedIndex]) return;
+        snapshot();
+        const [polygon] = polygons.splice(selectedIndex, 1);
+        if (where === "front") {
+            polygons.push(polygon);
+            selectedIndex = polygons.length - 1;
+        } else {
+            polygons.unshift(polygon);
+            selectedIndex = 0;
+        }
+        markDirty();
+        refreshLists();
+        redraw();
+        setStatus(where === "front" ? "Brought to front: it now covers the labels it overlaps." : "Sent to back: the labels it overlaps now cover it.");
     }
 
     function pointInPolygon([px, py], points) {
@@ -579,6 +670,8 @@
                 (active && active.id !== polygon.class_id
                     ? `<button type="button" class="btn btn-sm" data-ctx="reclass">Change to ${escapeHtml(active.label)}</button>` : "") +
                 `<button type="button" class="btn btn-sm btn-danger" data-ctx="delete">Delete <span class="kbd">Del</span></button>` +
+                `<button type="button" class="btn btn-sm btn-ghost" data-ctx="front" title="Cover the labels it overlaps">Bring to front</button>` +
+                `<button type="button" class="btn btn-sm btn-ghost" data-ctx="back" title="Let the labels it overlaps cover it">Send to back</button>` +
                 `<button type="button" class="btn btn-sm btn-ghost" data-ctx="deselect">Deselect</button>`;
         } else if (stroke) {
             const entry = classById(activeClassId) || { label: "?", color: "#fff" };
@@ -631,6 +724,8 @@
         if (action === "delete") deletePolygon(selectedIndex);
         else if (action === "deselect") { selectedIndex = -1; refreshLists(); redraw(); }
         else if (action === "reclass") changeSelectedClass(activeClassId);
+        else if (action === "front") moveSelected("front");
+        else if (action === "back") moveSelected("back");
         else if (action === "finish") closeCurrentPolygon();
         else if (action === "cancel") cancelDraft();
         else if (action === "undo-point") { currentPoints.pop(); if (!currentPoints.length) hoverPoint = null; redraw(); }
@@ -1455,6 +1550,17 @@
         $("dataset-kv").innerHTML = rows.map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd>`).join("");
         $("dataset-info").hidden = false;
     }
+
+    // ---------------- Protect existing labels switch ----------------
+    try { protectExisting = localStorage.getItem("labelProtectExisting") !== "0"; } catch (e) { /* storage blocked */ }
+    $("protect-input").checked = protectExisting;
+    $("protect-input").addEventListener("change", function () {
+        protectExisting = this.checked;
+        try { localStorage.setItem("labelProtectExisting", this.checked ? "1" : "0"); } catch (e) { /* storage blocked */ }
+        setStatus(protectExisting
+            ? "Protect existing labels: ON -- new shapes go around what is already labeled."
+            : "Protect existing labels: OFF -- new shapes cover what they overlap.");
+    });
 
     // ---------------- Area statistics ----------------
     const OPTION_KEYS = { band: "labelBorderBandM", other: "labelFillOther" };
