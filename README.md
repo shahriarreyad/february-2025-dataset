@@ -97,6 +97,22 @@ The labeling page pings the server while it is open to keep it awake.
    `EARTH_ENGINE_PROJECT_ID`, `EE_SERVICE_ACCOUNT_KEY` (paste the whole JSON
    key file), `GOOGLE_OAUTH_CLIENT_ID`, `APP_USERNAME`, `APP_PASSWORD`.
 
+5. **Unique area numbers (Firestore)**: every collection is numbered per
+   area name (`Bhawal_Forest_Gazipur_1`, `_2`, `_3`, ...) for everyone,
+   forever. The counters live in Firestore in the same Google Cloud project:
+   - Google Cloud Console -> Firestore -> Create database -> *Native mode*,
+     database ID `(default)`, any region (e.g. `asia-south1`).
+   - IAM & Admin -> IAM -> the service account from step 1 -> add the role
+     *Cloud Datastore User*.
+   - Each area's counter is the `count` field of a document in collection
+     `area_counters` (document ID = the name in lower case, e.g.
+     `bhawal_forest_gazipur`). To continue an existing numbering, set
+     `count` to the last number already used.
+   - Without Firestore working, the server refuses to start a collection
+     rather than risk a repeated name. On a PC without the service-account
+     key, numbers come from `historical_datasets/_area_counters.json` and are
+     unique on that PC only. `FIRESTORE_PROJECT_ID` overrides the project.
+
 Free-plan limits: 512 MB RAM (so areas are capped at 4 million pixels,
 ~400 km²), the first visit after a sleep takes ~1 minute to wake up, and
 jobs older than 24 h are deleted.

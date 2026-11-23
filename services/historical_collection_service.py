@@ -35,6 +35,7 @@ import ee
 import numpy as np
 import requests
 
+from services import area_counter
 from services.earth_engine_service import (
     FINAL_BAND_ORDER,
     build_quality_warnings,
@@ -603,10 +604,17 @@ def create_job(
 
     cleanup_old_jobs()
     period = collection_period()
+    # Every collection gets the next permanent number for its area name
+    # (Bhawal_Forest_Gazipur_1, _2, ...) so names never repeat across users
+    # or days. Reserved only after all checks pass, so no number is wasted
+    # on a rejected request.
+    typed_name = re.sub(r"\s+", " ", str(area_name).strip())
+    base_name = sanitize_area_name(typed_name)
+    number = area_counter.next_number(base_name, typed_name, DATASETS_DIR / "_area_counters.json")
     job = HistoricalJob(
         job_id=uuid.uuid4().hex,
-        area_name=str(area_name).strip(),
-        safe_area_name=sanitize_area_name(area_name),
+        area_name=f"{typed_name} {number}",
+        safe_area_name=f"{base_name}_{number}",
         coordinates=coordinates,
         start_year=COLLECTION_YEAR,
         end_year=COLLECTION_YEAR,
